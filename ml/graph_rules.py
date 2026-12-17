@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 import networkx as nx
+import numpy as np
 import pandas as pd
 
 
@@ -50,9 +51,12 @@ class Alert:
 
 
 def normalize_transactions(df: pd.DataFrame) -> pd.DataFrame:
-    """Standardize column names and parse timestamps to UTC epoch seconds."""
+    """Standardize column names, validate values, and parse timestamps to UTC epoch seconds."""
+    if df is None or len(df) == 0:
+        raise ValueError("Transaction dataset is empty.")
+
     rename_map = {}
-    cols = {c.lower().strip(): c for c in df.columns}
+    cols = {str(c).lower().strip(): c for c in df.columns}
     for target, aliases in {
         "from": ["from", "from_acct", "source", "src", "sender"],
         "to": ["to", "to_acct", "target", "dst", "receiver"],
@@ -61,7 +65,7 @@ def normalize_transactions(df: pd.DataFrame) -> pd.DataFrame:
         "tx_id": ["tx_id", "id", "transaction_id"],
     }.items():
         for alias in aliases:
-            if alias in cols:
+            if alias in cols and target not in rename_map.values():
                 rename_map[cols[alias]] = target
                 break
 
@@ -71,18 +75,35 @@ def normalize_transactions(df: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing required transaction columns: {sorted(missing)}")
 
-    if "tx_id" not in out.columns:
-        out["tx_id"] = [f"TX_{i:06d}" for i in range(1, len(out) + 1)]
-
+    # Validate non-null / non-empty account identifiers BEFORE stringifying
+    if out["from"].isna().any() or out["to"].isna().any():
+        raise ValueError("Transaction 'from' and 'to' accounts cannot be empty or null.")
     out["from"] = out["from"].astype(str).str.strip()
     out["to"] = out["to"].astype(str).str.strip()
-    out["amount"] = pd.to_numeric(out["amount"], errors="raise")
+    if (out["from"] == "").any() or (out["to"] == "").any():
+        raise ValueError("Transaction 'from' and 'to' accounts cannot be blank.")
 
+    out["amount"] = pd.to_numeric(out["amount"], errors="raise")
+    amt_vals = out["amount"].to_numpy(dtype=float)
+    if not np.isfinite(amt_vals).all() or (amt_vals <= 0).any():
+        raise ValueError("All transaction amounts must be finite numbers > 0.")
+
+    if out["time"].isna().any():
+        raise ValueError("Transaction 'time' column contains empty/null values.")
     if pd.api.types.is_numeric_dtype(out["time"]):
         out["ts"] = out["time"].astype(float)
+        if not np.isfinite(out["ts"].to_numpy(dtype=float)).all():
+            raise ValueError("Numeric timestamps must be finite.")
     else:
         dt = pd.to_datetime(out["time"], utc=True, errors="raise")
+        if dt.isna().any():
+            raise ValueError("Transaction 'time' column contains unparseable timestamps.")
         out["ts"] = (dt - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
+
+    if "tx_id" not in out.columns or out["tx_id"].isna().any() or out["tx_id"].astype(str).duplicated().any():
+        out["tx_id"] = [f"TX_{i:06d}" for i in range(1, len(out) + 1)]
+    else:
+        out["tx_id"] = out["tx_id"].astype(str).str.strip()
 
     out = out.sort_values("ts", kind="mergesort").reset_index(drop=True)
     return out

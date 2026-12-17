@@ -65,7 +65,8 @@ export default function App() {
     }
   };
 
-  const runAnalysis = async () => {
+  const runAnalysis = async (patOverride) => {
+    const activePattern = patOverride ?? patternFilter;
     setBusy(true);
     setBusyLabel("Running graph rules, classical SVM & quantum kernel...");
     setError("");
@@ -75,7 +76,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.detail || "Analysis failed.");
       setSummary(data.summary);
       setComparison(data.model_comparison);
-      const loadedAlerts = await fetchAlertsAndGraph(patternFilter);
+      const loadedAlerts = await fetchAlertsAndGraph(activePattern);
       await fetchFreezePlan();
       if (loadedAlerts.length > 0) {
         setSelectedAlert(loadedAlerts[0]);
@@ -96,10 +97,12 @@ export default function App() {
     setBusy(true);
     setBusyLabel("Loading seeded 5,000-tx demo...");
     setError("");
+    setHighlightedFreeze([]);
+    setPatternFilter("all");
     try {
       const res = await fetch("/api/demo/load?seed=42", { method: "POST" });
       if (!res.ok) throw new Error("Failed to load demo dataset.");
-      await runAnalysis();
+      await runAnalysis("all");
     } catch (err) {
       setError(err.message);
       setBusy(false);
@@ -113,13 +116,15 @@ export default function App() {
     setBusy(true);
     setBusyLabel(`Uploading ${file.name}...`);
     setError("");
+    setHighlightedFreeze([]);
+    setPatternFilter("all");
     try {
       const form = new FormData();
       form.append("file", file);
       const upRes = await fetch("/api/upload", { method: "POST", body: form });
       const upJson = await upRes.json();
       if (!upRes.ok) throw new Error(upJson.detail || "CSV upload rejected.");
-      await runAnalysis();
+      await runAnalysis("all");
     } catch (err) {
       setError(err.message);
       setBusy(false);
@@ -204,7 +209,7 @@ export default function App() {
           <button className="btn btn-accent" disabled={busy} onClick={handleLoadDemo}>
             Seeded Demo (5k txs)
           </button>
-          <button className="btn btn-primary" disabled={busy} onClick={runAnalysis}>
+          <button className="btn btn-primary" disabled={busy} onClick={() => runAnalysis()}>
             {busy ? busyLabel || "Running..." : "Analyze"}
           </button>
         </div>
