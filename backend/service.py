@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -21,7 +22,11 @@ from ml.graph_rules import normalize_transactions, run_rule_detection
 from ml.quantum_compare import _compute_metrics, sample_balanced_accounts
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "moneytrail.db"
+DB_PATH = (
+    Path("/tmp/moneytrail.db")
+    if os.environ.get("VERCEL")
+    else (BASE_DIR / "data" / "moneytrail.db")
+)
 DEFAULT_TX_PATH = BASE_DIR / "data" / "transactions.csv"
 DEFAULT_ACCT_LABELS_PATH = BASE_DIR / "data" / "labels_accounts.csv"
 

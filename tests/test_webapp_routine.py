@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from fastapi.testclient import TestClient
+from api.index import app as vercel_app
 from backend.main import app
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -107,6 +108,13 @@ def test_webapp_full_api_flow():
         # Restore seeded demo so local DB stays populated for UI
         client.post("/demo/load?seed=42")
         client.post("/analyze?run_quantum=true")
+
+
+def test_vercel_api_prefix_mount():
+    with TestClient(vercel_app) as client:
+        h = client.get("/api/health")
+        assert h.status_code == 200
+        assert h.json()["status"] == "ok"
 
 
 def test_frontend_builds_cleanly():
