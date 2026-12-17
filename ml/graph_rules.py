@@ -164,7 +164,9 @@ def _detect_loops(tx_df: pd.DataFrame, cfg: RuleConfig) -> list[Alert]:
                     if amt0 <= 0:
                         continue
                     stack = [(nxt, t0, amt0, [start, nxt], [tx0])]
-                    while stack:
+                    expansions = 0
+                    while stack and expansions < 4000:
+                        expansions += 1
                         cur, last_ts, last_amt, path, txs = stack.pop()
                         hops_so_far = len(path) - 1
                         for cand in sub.successors(cur):

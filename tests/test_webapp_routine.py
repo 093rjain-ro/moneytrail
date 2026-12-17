@@ -51,8 +51,26 @@ def test_webapp_full_api_flow():
         assert acct_res.status_code == 200
         acct = acct_res.json()
         assert acct["account"] == primary
+        assert acct["disposition"] == "open"
         assert len(acct["reasons"]) >= 1
         assert len(acct["transactions"]) >= 1
+
+        # Risk-ranked account directory, case disposition persistence, and SAR CSV export
+        dir_res = client.get("/accounts?only_flagged=true&limit=20")
+        assert dir_res.status_code == 200
+        assert dir_res.json()["count"] > 0
+
+        disp_res = client.post(
+            f"/accounts/{primary}/disposition",
+            json={"status": "escalated_sar", "note": "Verified cyclic layering"},
+        )
+        assert disp_res.status_code == 200
+        assert disp_res.json()["status"] == "escalated_sar"
+
+        sar_res = client.get("/export/sar")
+        assert sar_res.status_code == 200
+        assert "account,risk_score,disposition" in sar_res.text
+        assert primary in sar_res.text
 
         missing_acct = client.get("/accounts/DOES_NOT_EXIST_9999")
         assert missing_acct.status_code == 404

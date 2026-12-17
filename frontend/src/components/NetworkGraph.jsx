@@ -19,9 +19,11 @@ export default function NetworkGraph({
   const containerRef = useRef(null);
   const cyRef = useRef(null);
   const [layoutName, setLayoutName] = useState("cose");
+  const [selectedEdge, setSelectedEdge] = useState(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
+    setSelectedEdge(null);
 
     const nodes = (graphData?.nodes || []).map((n) => ({ ...n }));
     const edges = (graphData?.edges || []).map((e) => ({ ...e }));
@@ -36,7 +38,11 @@ export default function NetworkGraph({
             "background-color": (ele) =>
               PATTERN_COLORS[ele.data("primary_pattern")] || PATTERN_COLORS.normal,
             label: (ele) =>
-              ele.data("is_flagged_rule") || ele.data("classical_pred")
+              ele.data("is_flagged_rule") ||
+              ele.data("classical_pred") ||
+              ele.data("quantum_pred") ||
+              ele.hasClass("highlighted") ||
+              ele.hasClass("frozen")
                 ? ele.data("id")
                 : "",
             color: "#e2e8f0",
@@ -68,6 +74,7 @@ export default function NetworkGraph({
             "border-color": "#38bdf8",
             width: 28,
             height: 28,
+            label: "data(id)",
           },
         },
         {
@@ -87,6 +94,7 @@ export default function NetworkGraph({
             shape: "diamond",
             width: 28,
             height: 28,
+            label: "data(id)",
           },
         },
       ],
@@ -103,6 +111,10 @@ export default function NetworkGraph({
       if (id && onSelectAccount) onSelectAccount(id);
     });
 
+    cy.on("tap", "edge", (evt) => {
+      setSelectedEdge(evt.target.data());
+    });
+
     cyRef.current = cy;
     return () => {
       cy.destroy();
@@ -110,7 +122,6 @@ export default function NetworkGraph({
     };
   }, [graphData, layoutName]);
 
-  // Highlight selected account, alert subgraph, and optional freeze set without re-running layout
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
@@ -138,8 +149,27 @@ export default function NetworkGraph({
     }
   }, [selectedAccount, selectedAlert, freezeAccounts]);
 
+  const handleZoom = (factor) => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    cy.zoom({
+      level: cy.zoom() * factor,
+      renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
+    });
+  };
+
   const handleFit = () => {
     if (cyRef.current) cyRef.current.fit(undefined, 28);
+  };
+
+  const handleExportPng = () => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    const dataUrl = cy.png({ bg: "#090e1a", full: true, scale: 2 });
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = "moneytrail_network_graph.png";
+    a.click();
   };
 
   return (
@@ -160,7 +190,7 @@ export default function NetworkGraph({
         <span className="legend-item">
           <span className="dot" style={{ background: PATTERN_COLORS.normal }} /> Context Neighbor
         </span>
-        <span style={{ marginLeft: "auto", display: "flex", gap: "6px" }}>
+        <span style={{ marginLeft: "auto", display: "flex", gap: "5px", flexWrap: "wrap" }}>
           <select
             className="tab-btn"
             value={layoutName}
@@ -171,21 +201,43 @@ export default function NetworkGraph({
             <option value="circle">Circle</option>
             <option value="breadthfirst">Hierarchy</option>
           </select>
-          <button className="tab-btn" onClick={handleFit}>
-            Fit Graph
-          </button>
+          <button className="tab-btn" onClick={() => handleZoom(1.25)} title="Zoom In">+</button>
+          <button className="tab-btn" onClick={() => handleZoom(0.8)} title="Zoom Out">-</button>
+          <button className="tab-btn" onClick={handleFit}>Fit</button>
+          <button className="tab-btn" onClick={handleExportPng}>PNG</button>
         </span>
       </div>
       <div
         ref={containerRef}
         style={{
           width: "100%",
-          height: "430px",
+          height: "410px",
           background: "#090e1a",
           border: "1px solid #1e293b",
           borderRadius: "8px",
         }}
       />
+      <div className="edge-inspector">
+        {selectedEdge ? (
+          <>
+            <span>
+              <strong>{selectedEdge.id}</strong>: {selectedEdge.source} → {selectedEdge.target}
+            </span>
+            <span>
+              Amount: <strong>${Number(selectedEdge.amount).toLocaleString()}</strong> | Time:{" "}
+              {selectedEdge.time}
+            </span>
+            <span>
+              Patterns:{" "}
+              {selectedEdge.patterns?.length ? selectedEdge.patterns.join(", ") : "context transfer"}
+            </span>
+          </>
+        ) : (
+          <span className="subtext">
+            Tip: Click any node to open account investigation, or click an edge to inspect transfer metadata.
+          </span>
+        )}
+      </div>
     </div>
   );
 }

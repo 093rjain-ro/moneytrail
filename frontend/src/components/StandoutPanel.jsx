@@ -2,8 +2,9 @@ import { useState } from "react";
 
 export default function StandoutPanel({
   freezePlan,
+  freezeHighlightActive,
   onComputeFreeze,
-  onHighlightFreeze,
+  onToggleFreezeHighlight,
   onSelectAccount,
 }) {
   const [splitParts, setSplitParts] = useState(2);
@@ -12,7 +13,6 @@ export default function StandoutPanel({
   const [simRunning, setSimRunning] = useState(false);
   const [simResult, setSimResult] = useState(null);
   const [simError, setSimError] = useState("");
-  const [freezeHighlight, setFreezeHighlight] = useState(false);
 
   const runSimulation = async () => {
     setSimRunning(true);
@@ -35,14 +35,6 @@ export default function StandoutPanel({
       setSimError(err.message);
     } finally {
       setSimRunning(false);
-    }
-  };
-
-  const toggleFreezeHighlight = () => {
-    const next = !freezeHighlight;
-    setFreezeHighlight(next);
-    if (onHighlightFreeze) {
-      onHighlightFreeze(next ? (freezePlan?.freeze_accounts || []).map((f) => f.account) : []);
     }
   };
 
@@ -184,11 +176,11 @@ export default function StandoutPanel({
               Refresh Plan
             </button>
             <button
-              className={`btn ${freezeHighlight ? "btn-accent" : ""}`}
+              className={`btn ${freezeHighlightActive ? "btn-accent" : ""}`}
               disabled={!freezePlan || freezePlan.accounts_to_freeze_count === 0}
-              onClick={toggleFreezeHighlight}
+              onClick={onToggleFreezeHighlight}
             >
-              {freezeHighlight ? "Clear Graph Highlight" : "Highlight Freeze Set"}
+              {freezeHighlightActive ? "Clear Graph Highlight" : "Highlight Freeze Set"}
             </button>
           </div>
         </div>

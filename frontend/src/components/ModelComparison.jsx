@@ -36,8 +36,13 @@ export default function ModelComparison({ comparison }) {
           <div className="subtext">
             P {c14.precision} / R {c14.recall} / AUC {c14.roc_auc}
           </div>
+          <div className="bar-track">
+            <div className="bar-fill" style={{ width: `${c14.f1 * 100}%`, background: "#38bdf8" }} />
+          </div>
           {live.classical_14f_flagged !== undefined && (
-            <div className="subtext">Live flagged: {live.classical_14f_flagged} accts</div>
+            <div className="subtext" style={{ marginTop: "4px" }}>
+              Live flagged: {live.classical_14f_flagged} accts
+            </div>
           )}
         </div>
 
@@ -47,8 +52,13 @@ export default function ModelComparison({ comparison }) {
           <div className="subtext">
             P {c4.precision} / R {c4.recall} / {c4.runtime_sec}s
           </div>
+          <div className="bar-track">
+            <div className="bar-fill" style={{ width: `${c4.f1 * 100}%`, background: "#22c55e" }} />
+          </div>
           {live.classical_4f_flagged !== undefined && (
-            <div className="subtext">Live flagged: {live.classical_4f_flagged} accts</div>
+            <div className="subtext" style={{ marginTop: "4px" }}>
+              Live flagged: {live.classical_4f_flagged} accts
+            </div>
           )}
         </div>
 
@@ -58,8 +68,13 @@ export default function ModelComparison({ comparison }) {
           <div className="subtext">
             P {q4.precision} / R {q4.recall} / {q4.runtime_sec}s
           </div>
+          <div className="bar-track">
+            <div className="bar-fill" style={{ width: `${q4.f1 * 100}%`, background: "#a855f7" }} />
+          </div>
           {live.quantum_4f_flagged !== undefined && (
-            <div className="subtext">Live flagged: {live.quantum_4f_flagged} accts</div>
+            <div className="subtext" style={{ marginTop: "4px" }}>
+              Live flagged: {live.quantum_4f_flagged} accts
+            </div>
           )}
         </div>
       </div>

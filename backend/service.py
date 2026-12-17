@@ -28,8 +28,9 @@ DEFAULT_ACCT_LABELS_PATH = BASE_DIR / "data" / "labels_accounts.csv"
 
 def get_conn(db_path: Path = DB_PATH) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
 
@@ -82,6 +83,12 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 summary_json TEXT NOT NULL,
                 model_comparison_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS account_dispositions (
+                account TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                note TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             """
         )
@@ -242,6 +249,9 @@ def store_transactions(
     ]
     with get_conn(db_path) as conn:
         conn.execute("DELETE FROM transactions")
+        conn.execute("DELETE FROM alerts")
+        conn.execute("DELETE FROM account_scores")
+        conn.execute("DELETE FROM account_dispositions")
         conn.executemany(
             "INSERT INTO transactions (tx_id, from_acct, to_acct, amount, time, ts) VALUES (?, ?, ?, ?, ?, ?)",
             rows,
@@ -389,11 +399,19 @@ def run_full_analysis(
         "total_accounts": int(len(feat_df)),
     }
 
+    alert_tx_set = {tid for a in rule_res["alerts"] for tid in a["tx_ids"]}
+    total_volume = float(tx_df["amount"].sum())
+    flagged_volume = float(tx_df[tx_df["tx_id"].isin(alert_tx_set)]["amount"].sum())
+    high_sev_count = sum(1 for a in rule_res["alerts"] if a["severity"] == "high")
+
     summary = {
         "dataset_name": dataset_name,
         "n_transactions": int(len(tx_df)),
         "n_accounts": int(len(feat_df)),
+        "total_volume": round(total_volume, 2),
+        "flagged_volume": round(flagged_volume, 2),
         "alert_count": int(len(alert_rows)),
+        "high_severity_alerts": int(high_sev_count),
         "counts_by_pattern": rule_res["counts_by_pattern"],
         "flagged_accounts_count": int(len(flagged_map)),
         "ml_flagged_accounts_count": int(c14_pred.sum()),

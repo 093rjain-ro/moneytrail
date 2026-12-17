@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import io
 import json
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 import pandas as pd
 from pydantic import BaseModel, Field
 
@@ -257,12 +259,142 @@ def get_graph(
     }
 
 
+@app.get("/accounts")
+def list_accounts(
+    q: str = Query(default=""),
+    only_flagged: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict:
+    """Searchable risk-ranked account directory for AML investigators."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.account, s.is_flagged_rule, s.patterns_json, s.classical_14f_pred,
+                   s.quantum_4f_pred, s.risk_score,
+                   COALESCE(d.status, 'open') AS disposition
+            FROM account_scores s
+            LEFT JOIN account_dispositions d ON d.account = s.account
+            ORDER BY s.risk_score DESC, s.account ASC
+            """
+        ).fetchall()
+
+    q_norm = q.strip().lower()
+    items = []
+    for r in rows:
+        if q_norm and q_norm not in r["account"].lower():
+            continue
+        is_flagged = bool(r["is_flagged_rule"] or r["classical_14f_pred"] or r["quantum_4f_pred"])
+        if only_flagged and not is_flagged:
+            continue
+        items.append(
+            {
+                "account": r["account"],
+                "risk_score": r["risk_score"],
+                "is_flagged_rule": bool(r["is_flagged_rule"]),
+                "classical_14f_pred": bool(r["classical_14f_pred"]),
+                "quantum_4f_pred": bool(r["quantum_4f_pred"]),
+                "patterns": json.loads(r["patterns_json"]),
+                "disposition": r["disposition"],
+            }
+        )
+        if len(items) >= limit:
+            break
+    return {"count": len(items), "accounts": items}
+
+
+class DispositionRequest(BaseModel):
+    status: Literal["open", "under_review", "escalated_sar", "frozen", "dismissed"]
+    note: str = Field(default="", max_length=500)
+
+
+@app.post("/accounts/{account_id}/disposition")
+def set_account_disposition(account_id: str, req: DispositionRequest) -> dict:
+    """Persist investigator case status and compliance note for an account."""
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM account_scores WHERE account = ?", (account_id,)
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO account_dispositions (account, status, note, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (account_id, req.status, req.note.strip(), now),
+        )
+        conn.commit()
+    return {
+        "account": account_id,
+        "status": req.status,
+        "note": req.note.strip(),
+        "updated_at": now,
+    }
+
+
+@app.get("/export/sar")
+def export_sar_csv() -> StreamingResponse:
+    """Export flagged accounts and plain-English reasons as a compliance SAR CSV."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.account, s.risk_score, s.is_flagged_rule, s.patterns_json,
+                   s.classical_14f_pred, s.quantum_4f_pred, s.reasons_json,
+                   COALESCE(d.status, 'open') AS disposition,
+                   COALESCE(d.note, '') AS note
+            FROM account_scores s
+            LEFT JOIN account_dispositions d ON d.account = s.account
+            WHERE s.is_flagged_rule = 1 OR s.classical_14f_pred = 1 OR s.quantum_4f_pred = 1
+            ORDER BY s.risk_score DESC, s.account ASC
+            """
+        ).fetchall()
+
+    records = [
+        {
+            "account": r["account"],
+            "risk_score": r["risk_score"],
+            "disposition": r["disposition"],
+            "rule_flagged": bool(r["is_flagged_rule"]),
+            "classical_svm_flagged": bool(r["classical_14f_pred"]),
+            "quantum_svm_flagged": bool(r["quantum_4f_pred"]),
+            "patterns": ";".join(json.loads(r["patterns_json"])),
+            "reasons": " | ".join(json.loads(r["reasons_json"])),
+            "analyst_note": r["note"],
+        }
+        for r in rows
+    ]
+    sar_cols = [
+        "account",
+        "risk_score",
+        "disposition",
+        "rule_flagged",
+        "classical_svm_flagged",
+        "quantum_svm_flagged",
+        "patterns",
+        "reasons",
+        "analyst_note",
+    ]
+    buf = io.StringIO()
+    pd.DataFrame(records, columns=sar_cols).to_csv(buf, index=False)
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=moneytrail_sar_report.csv"},
+    )
+
+
 @app.get("/accounts/{account_id}")
 def get_account_detail(account_id: str) -> dict:
-    """Return full 'why flagged' profile, features, ML verdicts, and transactions for an account."""
+    """Return full 'why flagged' profile, features, ML verdicts, disposition, and transactions."""
     with get_conn() as conn:
         acct_row = conn.execute(
             "SELECT * FROM account_scores WHERE account = ?", (account_id,)
+        ).fetchone()
+        disp_row = conn.execute(
+            "SELECT status, note, updated_at FROM account_dispositions WHERE account = ?",
+            (account_id,),
         ).fetchone()
         tx_rows = conn.execute(
             """
@@ -324,7 +456,11 @@ def get_account_detail(account_id: str) -> dict:
 
     return {
         **profile,
+        "disposition": disp_row["status"] if disp_row else "open",
+        "disposition_note": disp_row["note"] if disp_row else "",
+        "disposition_updated_at": disp_row["updated_at"] if disp_row else None,
         "alerts": related_alerts,
+        "total_transactions": len(tx_rows),
         "transactions": [
             {
                 "tx_id": t["tx_id"],
@@ -334,7 +470,7 @@ def get_account_detail(account_id: str) -> dict:
                 "time": t["time"],
                 "direction": "out" if t["from_acct"] == account_id else "in",
             }
-            for t in tx_rows
+            for t in tx_rows[:500]
         ],
     }
 

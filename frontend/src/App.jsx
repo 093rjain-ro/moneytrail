@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import NetworkGraph from "./components/NetworkGraph";
 import ModelComparison from "./components/ModelComparison";
 import StandoutPanel from "./components/StandoutPanel";
@@ -8,6 +8,14 @@ const PATTERNS = [
   { key: "loop", label: "Loops" },
   { key: "fan_in", label: "Fan-In" },
   { key: "pass_through", label: "Pass-Through" },
+];
+
+const DISPOSITIONS = [
+  { key: "open", label: "Open" },
+  { key: "under_review", label: "Under Review" },
+  { key: "frozen", label: "Freeze Hold" },
+  { key: "escalated_sar", label: "Escalate SAR" },
+  { key: "dismissed", label: "Dismissed" },
 ];
 
 export default function App() {
@@ -20,14 +28,30 @@ export default function App() {
   const [summary, setSummary] = useState(null);
   const [comparison, setComparison] = useState(null);
   const [alerts, setAlerts] = useState([]);
+  const [accountList, setAccountList] = useState([]);
   const [graphData, setGraphData] = useState({ nodes: [], edges: [], stats: {} });
   const [patternFilter, setPatternFilter] = useState("all");
+
+  const [sideTab, setSideTab] = useState("alerts"); // "alerts" | "accounts"
+  const [searchQuery, setSearchQuery] = useState("");
 
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [selectedAccountId, setSelectedAccountId] = useState(null);
   const [accountDetail, setAccountDetail] = useState(null);
+  const [dispStatus, setDispStatus] = useState("open");
+  const [dispNote, setDispNote] = useState("");
+  const [dispSaving, setDispSaving] = useState(false);
+
   const [freezePlan, setFreezePlan] = useState(null);
-  const [highlightedFreeze, setHighlightedFreeze] = useState([]);
+  const [freezeHighlightActive, setFreezeHighlightActive] = useState(false);
+
+  const highlightedFreeze = useMemo(
+    () =>
+      freezeHighlightActive
+        ? (freezePlan?.freeze_accounts || []).map((f) => f.account)
+        : [],
+    [freezeHighlightActive, freezePlan]
+  );
 
   const fetchFreezePlan = async () => {
     try {
@@ -35,6 +59,18 @@ export default function App() {
       if (res.ok) setFreezePlan(await res.json());
     } catch {
       // ignore if offline
+    }
+  };
+
+  const fetchAccountDirectory = async () => {
+    try {
+      const res = await fetch("/api/accounts?only_flagged=true&limit=250");
+      if (res.ok) {
+        const data = await res.json();
+        setAccountList(data.accounts || []);
+      }
+    } catch {
+      // ignore
     }
   };
 
@@ -59,7 +95,10 @@ export default function App() {
     try {
       const res = await fetch(`/api/accounts/${encodeURIComponent(acctId)}`);
       if (!res.ok) throw new Error(`Account ${acctId} not found`);
-      setAccountDetail(await res.json());
+      const detail = await res.json();
+      setAccountDetail(detail);
+      setDispStatus(detail.disposition || "open");
+      setDispNote(detail.disposition_note || "");
     } catch (err) {
       setError(err.message);
     }
@@ -77,7 +116,7 @@ export default function App() {
       setSummary(data.summary);
       setComparison(data.model_comparison);
       const loadedAlerts = await fetchAlertsAndGraph(activePattern);
-      await fetchFreezePlan();
+      await Promise.all([fetchFreezePlan(), fetchAccountDirectory()]);
       if (loadedAlerts.length > 0) {
         setSelectedAlert(loadedAlerts[0]);
         await loadAccountDetail(loadedAlerts[0].primary_account);
@@ -97,7 +136,7 @@ export default function App() {
     setBusy(true);
     setBusyLabel("Loading seeded 5,000-tx demo...");
     setError("");
-    setHighlightedFreeze([]);
+    setFreezeHighlightActive(false);
     setPatternFilter("all");
     try {
       const res = await fetch("/api/demo/load?seed=42", { method: "POST" });
@@ -116,7 +155,7 @@ export default function App() {
     setBusy(true);
     setBusyLabel(`Uploading ${file.name}...`);
     setError("");
-    setHighlightedFreeze([]);
+    setFreezeHighlightActive(false);
     setPatternFilter("all");
     try {
       const form = new FormData();
@@ -134,7 +173,39 @@ export default function App() {
     }
   };
 
-  // Initial load: check health, restore last run or trigger initial demo analysis
+  const handleSaveDisposition = async () => {
+    if (!accountDetail) return;
+    setDispSaving(true);
+    setError("");
+    try {
+      const res = await fetch(
+        `/api/accounts/${encodeURIComponent(accountDetail.account)}/disposition`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: dispStatus, note: dispNote }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to save disposition");
+      setAccountDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              disposition: data.status,
+              disposition_note: data.note,
+              disposition_updated_at: data.updated_at,
+            }
+          : prev
+      );
+      await fetchAccountDirectory();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDispSaving(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -149,7 +220,7 @@ export default function App() {
           setSummary(mJson.summary);
           setComparison(mJson.model_comparison);
           const loaded = await fetchAlertsAndGraph("all");
-          await fetchFreezePlan();
+          await Promise.all([fetchFreezePlan(), fetchAccountDirectory()]);
           if (loaded.length > 0 && !cancelled) {
             setSelectedAlert(loaded[0]);
             await loadAccountDetail(loaded[0].primary_account);
@@ -184,14 +255,40 @@ export default function App() {
     await loadAccountDetail(alert.primary_account);
   };
 
+  const filteredAlerts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return alerts;
+    return alerts.filter(
+      (a) =>
+        a.alert_id.toLowerCase().includes(q) ||
+        a.primary_account.toLowerCase().includes(q) ||
+        a.reason.toLowerCase().includes(q) ||
+        a.accounts.some((ac) => ac.toLowerCase().includes(q))
+    );
+  }, [alerts, searchQuery]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return accountList;
+    return accountList.filter(
+      (a) =>
+        a.account.toLowerCase().includes(q) ||
+        a.disposition.toLowerCase().includes(q) ||
+        a.patterns.some((p) => p.toLowerCase().includes(q))
+    );
+  }, [accountList, searchQuery]);
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <h1>MoneyTrail</h1>
-          <p>Quantum-Enhanced Fraud &amp; Money Laundering Detection Workbench</p>
+          <p>Quantum-Enhanced AML &amp; Financial Crime Investigation Platform</p>
         </div>
         <div className="controls">
+          <span className={`badge ${health === "Online" ? "badge-ok" : "badge-high"}`}>
+            API: {health}
+          </span>
           <input
             ref={fileInputRef}
             type="file"
@@ -212,34 +309,57 @@ export default function App() {
           <button className="btn btn-primary" disabled={busy} onClick={() => runAnalysis()}>
             {busy ? busyLabel || "Running..." : "Analyze"}
           </button>
+          <a className="btn" href="/api/export/sar" download="moneytrail_sar_report.csv">
+            Export SAR CSV
+          </a>
         </div>
       </header>
 
-      <div className="status-bar">
-        <span className="stat-pill">
-          API: <strong>{health}</strong>
-        </span>
-        {summary && (
-          <>
-            <span className="stat-pill">
-              Dataset: <strong>{summary.dataset_name}</strong>
-            </span>
-            <span className="stat-pill">
-              Transactions: <strong>{summary.n_transactions}</strong> ({summary.n_accounts} accts)
-            </span>
-            <span className="stat-pill">
-              Alerts: <strong>{summary.alert_count}</strong> (Loops:{" "}
-              {summary.counts_by_pattern?.loop ?? 0}, Fan-In:{" "}
-              {summary.counts_by_pattern?.fan_in ?? 0}, Pass-Through:{" "}
-              {summary.counts_by_pattern?.pass_through ?? 0})
-            </span>
-            <span className="stat-pill">
-              Rule Flagged: <strong>{summary.flagged_accounts_count}</strong> | SVM Flagged:{" "}
-              <strong>{summary.ml_flagged_accounts_count}</strong>
-            </span>
-          </>
-        )}
-      </div>
+      {summary && (
+        <section className="kpi-grid">
+          <div className="kpi-card">
+            <div className="kpi-label">Active Dataset</div>
+            <div className="kpi-value" style={{ fontSize: "0.98rem" }}>{summary.dataset_name}</div>
+            <div className="kpi-sub">
+              {summary.n_transactions.toLocaleString()} txs / {summary.n_accounts.toLocaleString()} accounts
+            </div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">Total Flow Volume</div>
+            <div className="kpi-value">
+              ${Number(summary.total_volume ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+            </div>
+            <div className="kpi-sub">
+              Flagged: ${Number(summary.flagged_volume ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+            </div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">AML Alerts</div>
+            <div className="kpi-value">{summary.alert_count}</div>
+            <div className="kpi-sub">
+              {summary.high_severity_alerts ?? 0} high severity
+            </div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">Flagged Accounts</div>
+            <div className="kpi-value">
+              {summary.flagged_accounts_count} / {summary.ml_flagged_accounts_count}
+            </div>
+            <div className="kpi-sub">Rule flagged / RBF SVM flagged</div>
+          </div>
+          <div className="kpi-card">
+            <div className="kpi-label">Loop Freeze Efficiency</div>
+            <div className="kpi-value">
+              {freezePlan ? `${freezePlan.accounts_to_freeze_count} holds` : "-"}
+            </div>
+            <div className="kpi-sub">
+              {freezePlan
+                ? `Breaks ${freezePlan.loops_broken}/${freezePlan.total_loops} loops (${freezePlan.harm_reduction_pct}% saved)`
+                : "Pending analysis"}
+            </div>
+          </div>
+        </section>
+      )}
 
       {error && <div className="error-banner">{error}</div>}
 
@@ -250,7 +370,7 @@ export default function App() {
               <h2>Transaction Network Graph</h2>
               <div className="subtext">
                 Showing {graphData.stats?.nodes ?? 0} accounts &amp; {graphData.stats?.edges ?? 0} transfers
-                ({graphData.stats?.alert_edges ?? 0} alert edges). Click any node to inspect.
+                ({graphData.stats?.alert_edges ?? 0} alert edges).
               </div>
             </div>
             <div className="tabs">
@@ -276,36 +396,104 @@ export default function App() {
 
         <div className="panel">
           <div className="panel-header">
-            <h2>Alert List ({alerts.length})</h2>
-            <span className="subtext">Click an alert to highlight &amp; inspect</span>
-          </div>
-          <div className="alert-scroll">
-            {alerts.length === 0 && (
-              <div className="subtext">No alerts match the current filter.</div>
-            )}
-            {alerts.map((a) => (
-              <div
-                key={a.alert_id}
-                className={`alert-card ${
-                  selectedAlert?.alert_id === a.alert_id ? "selected" : ""
-                }`}
-                onClick={() => handleSelectAlert(a)}
+            <h2>
+              {sideTab === "alerts"
+                ? `Alert Queue (${filteredAlerts.length})`
+                : `Risk Directory (${filteredAccounts.length})`}
+            </h2>
+            <div className="tabs">
+              <button
+                className={`tab-btn ${sideTab === "alerts" ? "active" : ""}`}
+                onClick={() => setSideTab("alerts")}
               >
-                <div className="alert-card-top">
-                  <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                    <span className={`badge badge-${a.pattern}`}>
-                      {a.pattern.replace("_", " ")}
-                    </span>
-                    <span className={`badge badge-${a.severity}`}>{a.severity}</span>
-                    <strong style={{ fontSize: "0.86rem" }}>{a.primary_account}</strong>
+                Alerts
+              </button>
+              <button
+                className={`tab-btn ${sideTab === "accounts" ? "active" : ""}`}
+                onClick={() => setSideTab("accounts")}
+              >
+                Accounts
+              </button>
+            </div>
+          </div>
+
+          <input
+            className="search-input"
+            type="text"
+            placeholder={
+              sideTab === "alerts"
+                ? "Search account ID, alert ID, or reason..."
+                : "Search flagged account ID, pattern, or status..."
+            }
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+
+          <div className="alert-scroll">
+            {sideTab === "alerts" ? (
+              <>
+                {filteredAlerts.length === 0 && (
+                  <div className="subtext">No alerts match the current filter.</div>
+                )}
+                {filteredAlerts.map((a) => (
+                  <div
+                    key={a.alert_id}
+                    className={`alert-card ${
+                      selectedAlert?.alert_id === a.alert_id ? "selected" : ""
+                    }`}
+                    onClick={() => handleSelectAlert(a)}
+                  >
+                    <div className="alert-card-top">
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <span className={`badge badge-${a.pattern}`}>
+                          {a.pattern.replace("_", " ")}
+                        </span>
+                        <span className={`badge badge-${a.severity}`}>{a.severity}</span>
+                        <strong style={{ fontSize: "0.86rem" }}>{a.primary_account}</strong>
+                      </div>
+                      <span style={{ fontSize: "0.82rem", color: "#93c5fd", fontWeight: 600 }}>
+                        ${Number(a.total_amount).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="alert-reason">{a.reason}</div>
                   </div>
-                  <span style={{ fontSize: "0.82rem", color: "#93c5fd", fontWeight: 600 }}>
-                    ${Number(a.total_amount).toLocaleString()}
-                  </span>
-                </div>
-                <div className="alert-reason">{a.reason}</div>
-              </div>
-            ))}
+                ))}
+              </>
+            ) : (
+              <>
+                {filteredAccounts.length === 0 && (
+                  <div className="subtext">No flagged accounts match the search.</div>
+                )}
+                {filteredAccounts.map((ac) => (
+                  <div
+                    key={ac.account}
+                    className={`alert-card ${
+                      selectedAccountId === ac.account ? "selected" : ""
+                    }`}
+                    onClick={() => loadAccountDetail(ac.account)}
+                  >
+                    <div className="alert-card-top">
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <strong style={{ fontSize: "0.86rem" }}>{ac.account}</strong>
+                        {ac.patterns.map((p) => (
+                          <span key={p} className={`badge badge-${p}`}>
+                            {p.replace("_", " ")}
+                          </span>
+                        ))}
+                      </div>
+                      <span className="badge badge-warn">
+                        Risk {(ac.risk_score * 100).toFixed(0)}% · {ac.disposition}
+                      </span>
+                    </div>
+                    <div className="subtext">
+                      Rule: {ac.is_flagged_rule ? "Yes" : "No"} | RBF SVM:{" "}
+                      {ac.classical_14f_pred ? "Yes" : "No"} | Q-SVM:{" "}
+                      {ac.quantum_4f_pred ? "Yes" : "No"}
+                    </div>
+                  </div>
+                ))}
+              </>
+            )}
           </div>
         </div>
       </section>
@@ -318,11 +506,11 @@ export default function App() {
                 Why Flagged {accountDetail ? `— ${accountDetail.account}` : ""}
               </h2>
               <div className="subtext">
-                Plain-English rule triggers, ML/Quantum verdicts, and account timeline
+                Plain-English rule triggers, ML/Quantum verdicts, case disposition, and timeline
               </div>
             </div>
             {accountDetail && (
-              <div style={{ display: "flex", gap: "6px" }}>
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
                 <span
                   className={`badge ${
                     accountDetail.is_flagged_rule ? "badge-high" : "badge-ok"
@@ -349,7 +537,7 @@ export default function App() {
           </div>
 
           {!accountDetail ? (
-            <div className="subtext">Select a node or alert to see explanation details.</div>
+            <div className="subtext">Select a node, alert, or account to inspect details.</div>
           ) : (
             <>
               {(accountDetail.reasons || []).map((r, i) => (
@@ -357,6 +545,37 @@ export default function App() {
                   {r}
                 </div>
               ))}
+
+              <div className="disp-bar">
+                <span className="subtext" style={{ fontWeight: 600 }}>Case Status:</span>
+                <select
+                  className="tab-btn"
+                  value={dispStatus}
+                  onChange={(e) => setDispStatus(e.target.value)}
+                  aria-label="Case disposition"
+                >
+                  {DISPOSITIONS.map((d) => (
+                    <option key={d.key} value={d.key}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="search-input"
+                  style={{ flex: 1, minWidth: "160px", marginBottom: 0 }}
+                  type="text"
+                  placeholder="Analyst compliance note (optional)..."
+                  value={dispNote}
+                  onChange={(e) => setDispNote(e.target.value)}
+                />
+                <button
+                  className="btn btn-primary"
+                  disabled={dispSaving}
+                  onClick={handleSaveDisposition}
+                >
+                  {dispSaving ? "Saving..." : "Save Case"}
+                </button>
+              </div>
 
               <div className="kv-grid">
                 <div className="kv-item">
@@ -380,8 +599,11 @@ export default function App() {
                   <strong>{accountDetail.features?.max_peer_in_burst_12h ?? "-"}</strong>
                 </div>
                 <div className="kv-item">
-                  <span>SCC Size (log)</span>
-                  <strong>{accountDetail.features?.in_scc_size ?? "-"}</strong>
+                  <span>Transactions</span>
+                  <strong>
+                    {accountDetail.transactions?.length ?? 0} of{" "}
+                    {accountDetail.total_transactions ?? accountDetail.transactions?.length ?? 0}
+                  </strong>
                 </div>
               </div>
 
@@ -398,7 +620,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {(accountDetail.transactions || []).slice(0, 50).map((t) => (
+                    {(accountDetail.transactions || []).map((t) => (
                       <tr key={t.tx_id}>
                         <td>{t.tx_id}</td>
                         <td>{t.direction.toUpperCase()}</td>
@@ -420,8 +642,9 @@ export default function App() {
 
       <StandoutPanel
         freezePlan={freezePlan}
+        freezeHighlightActive={freezeHighlightActive}
         onComputeFreeze={fetchFreezePlan}
-        onHighlightFreeze={setHighlightedFreeze}
+        onToggleFreezeHighlight={() => setFreezeHighlightActive((v) => !v)}
         onSelectAccount={loadAccountDetail}
       />
     </div>
