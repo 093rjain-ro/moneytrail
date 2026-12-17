@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { apiFetchJson } from "../api";
 
 export default function StandoutPanel({
   freezePlan,
@@ -18,7 +19,7 @@ export default function StandoutPanel({
     setSimRunning(true);
     setSimError("");
     try {
-      const res = await fetch("/api/simulate/launderer", {
+      const data = await apiFetchJson("/api/simulate/launderer", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -28,8 +29,6 @@ export default function StandoutPanel({
           run_quantum: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Simulation failed");
       setSimResult(data);
     } catch (err) {
       setSimError(err.message);

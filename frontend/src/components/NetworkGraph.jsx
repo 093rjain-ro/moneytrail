@@ -18,6 +18,8 @@ export default function NetworkGraph({
 }) {
   const containerRef = useRef(null);
   const cyRef = useRef(null);
+  const onSelectAccountRef = useRef(onSelectAccount);
+  onSelectAccountRef.current = onSelectAccount;
   const [layoutName, setLayoutName] = useState("cose");
   const [selectedEdge, setSelectedEdge] = useState(null);
 
@@ -108,11 +110,17 @@ export default function NetworkGraph({
 
     cy.on("tap", "node", (evt) => {
       const id = evt.target.id();
-      if (id && onSelectAccount) onSelectAccount(id);
+      if (id && onSelectAccountRef.current) onSelectAccountRef.current(id);
     });
 
     cy.on("tap", "edge", (evt) => {
       setSelectedEdge(evt.target.data());
+    });
+
+    cy.on("tap", (evt) => {
+      if (evt.target === cy) {
+        setSelectedEdge(null);
+      }
     });
 
     cyRef.current = cy;
@@ -147,7 +155,7 @@ export default function NetworkGraph({
         if (fSet.has(n.id())) n.addClass("frozen");
       });
     }
-  }, [selectedAccount, selectedAlert, freezeAccounts]);
+  }, [graphData, layoutName, selectedAccount, selectedAlert, freezeAccounts]);
 
   const handleZoom = (factor) => {
     const cy = cyRef.current;

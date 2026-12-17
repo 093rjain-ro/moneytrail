@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { apiFetchJson } from "./api";
 import NetworkGraph from "./components/NetworkGraph";
 import ModelComparison from "./components/ModelComparison";
 import StandoutPanel from "./components/StandoutPanel";
@@ -20,6 +21,7 @@ const DISPOSITIONS = [
 
 export default function App() {
   const fileInputRef = useRef(null);
+  const patternReqRef = useRef(0);
   const [health, setHealth] = useState("checking...");
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("");
@@ -55,8 +57,7 @@ export default function App() {
 
   const fetchFreezePlan = async () => {
     try {
-      const res = await fetch("/api/freeze-plan");
-      if (res.ok) setFreezePlan(await res.json());
+      setFreezePlan(await apiFetchJson("/api/freeze-plan"));
     } catch {
       // ignore if offline
     }
@@ -64,26 +65,18 @@ export default function App() {
 
   const fetchAccountDirectory = async () => {
     try {
-      const res = await fetch("/api/accounts?only_flagged=true&limit=250");
-      if (res.ok) {
-        const data = await res.json();
-        setAccountList(data.accounts || []);
-      }
+      const data = await apiFetchJson("/api/accounts?only_flagged=true&limit=1000");
+      setAccountList(data.accounts || []);
     } catch {
       // ignore
     }
   };
 
   const fetchAlertsAndGraph = async (pat) => {
-    const [alertsRes, graphRes] = await Promise.all([
-      fetch(`/api/alerts?pattern=${encodeURIComponent(pat)}`),
-      fetch(`/api/graph?pattern=${encodeURIComponent(pat)}&max_edges=320`),
+    const [alertsJson, graphJson] = await Promise.all([
+      apiFetchJson(`/api/alerts?pattern=${encodeURIComponent(pat)}`),
+      apiFetchJson(`/api/graph?pattern=${encodeURIComponent(pat)}&max_edges=600`),
     ]);
-    if (!alertsRes.ok || !graphRes.ok) {
-      throw new Error("Failed to load alerts or graph from backend.");
-    }
-    const alertsJson = await alertsRes.json();
-    const graphJson = await graphRes.json();
     setAlerts(alertsJson.alerts || []);
     setGraphData(graphJson);
     return alertsJson.alerts || [];
@@ -93,9 +86,7 @@ export default function App() {
     if (!acctId) return;
     setSelectedAccountId(acctId);
     try {
-      const res = await fetch(`/api/accounts/${encodeURIComponent(acctId)}`);
-      if (!res.ok) throw new Error(`Account ${acctId} not found`);
-      const detail = await res.json();
+      const detail = await apiFetchJson(`/api/accounts/${encodeURIComponent(acctId)}`);
       setAccountDetail(detail);
       setDispStatus(detail.disposition || "open");
       setDispNote(detail.disposition_note || "");
@@ -110,9 +101,7 @@ export default function App() {
     setBusyLabel("Running graph rules, classical SVM & quantum kernel...");
     setError("");
     try {
-      const res = await fetch("/api/analyze", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Analysis failed.");
+      const data = await apiFetchJson("/api/analyze", { method: "POST" });
       setSummary(data.summary);
       setComparison(data.model_comparison);
       const loadedAlerts = await fetchAlertsAndGraph(activePattern);
@@ -122,6 +111,7 @@ export default function App() {
         await loadAccountDetail(loadedAlerts[0].primary_account);
       } else {
         setSelectedAlert(null);
+        setSelectedAccountId(null);
         setAccountDetail(null);
       }
     } catch (err) {
@@ -139,8 +129,7 @@ export default function App() {
     setFreezeHighlightActive(false);
     setPatternFilter("all");
     try {
-      const res = await fetch("/api/demo/load?seed=42", { method: "POST" });
-      if (!res.ok) throw new Error("Failed to load demo dataset.");
+      await apiFetchJson("/api/demo/load?seed=42", { method: "POST" });
       await runAnalysis("all");
     } catch (err) {
       setError(err.message);
@@ -160,9 +149,7 @@ export default function App() {
     try {
       const form = new FormData();
       form.append("file", file);
-      const upRes = await fetch("/api/upload", { method: "POST", body: form });
-      const upJson = await upRes.json();
-      if (!upRes.ok) throw new Error(upJson.detail || "CSV upload rejected.");
+      await apiFetchJson("/api/upload", { method: "POST", body: form });
       await runAnalysis("all");
     } catch (err) {
       setError(err.message);
@@ -178,7 +165,7 @@ export default function App() {
     setDispSaving(true);
     setError("");
     try {
-      const res = await fetch(
+      const data = await apiFetchJson(
         `/api/accounts/${encodeURIComponent(accountDetail.account)}/disposition`,
         {
           method: "POST",
@@ -186,8 +173,6 @@ export default function App() {
           body: JSON.stringify({ status: dispStatus, note: dispNote }),
         }
       );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Failed to save disposition");
       setAccountDetail((prev) =>
         prev
           ? {
@@ -210,12 +195,15 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const hRes = await fetch("/api/health");
-        const hJson = await hRes.json();
+        const hJson = await apiFetchJson("/api/health");
         if (!cancelled) setHealth(hJson.status === "ok" ? "Online" : "Degraded");
+      } catch {
+        if (!cancelled) setHealth("Offline");
+        return;
+      }
 
-        const mRes = await fetch("/api/metrics");
-        const mJson = await mRes.json();
+      try {
+        const mJson = await apiFetchJson("/api/metrics");
         if (mJson.has_run && !cancelled) {
           setSummary(mJson.summary);
           setComparison(mJson.model_comparison);
@@ -228,8 +216,8 @@ export default function App() {
         } else if (!cancelled) {
           await handleLoadDemo();
         }
-      } catch {
-        if (!cancelled) setHealth("Offline");
+      } catch (err) {
+        if (!cancelled) setError(err.message);
       }
     })();
     return () => {
@@ -239,14 +227,22 @@ export default function App() {
 
   const handlePatternChange = async (pat) => {
     setPatternFilter(pat);
+    const reqId = ++patternReqRef.current;
     try {
       const loaded = await fetchAlertsAndGraph(pat);
+      if (reqId !== patternReqRef.current) return;
       if (loaded.length > 0) {
         setSelectedAlert(loaded[0]);
         await loadAccountDetail(loaded[0].primary_account);
+      } else {
+        setSelectedAlert(null);
+        setSelectedAccountId(null);
+        setAccountDetail(null);
       }
     } catch (err) {
-      setError(err.message);
+      if (reqId === patternReqRef.current) {
+        setError(err.message);
+      }
     }
   };
 
