@@ -218,19 +218,20 @@ def generate_dataset(
             gid,
         )
 
-    # 7) Fill remaining budget up to total_txs with organic P2P activity
+    # 7) Fill remaining budget up to total_txs with organic P2P activity across all accounts
     remaining = max(0, cfg.total_txs - len(tx_rows))
-    if remaining > 0 and len(normal_accounts) >= 2:
-        src_choices = rng.choice(normal_accounts, size=remaining, replace=True)
-        dst_choices = rng.choice(normal_accounts, size=remaining, replace=True)
+    if remaining > 0 and len(accounts) >= 2:
+        src_choices = rng.choice(accounts, size=remaining, replace=True)
+        dst_choices = rng.choice(accounts, size=remaining, replace=True)
         offsets = rng.integers(0, cfg.days_span * 24 * 60, size=remaining)
         amts = np.exp(rng.normal(loc=5.2, scale=0.9, size=remaining))  # ~30 to ~1500
         amts = np.clip(amts, 12.0, 4200.0)
+        acct_pos = {a: i for i, a in enumerate(accounts)}
         for s, d, off, amt in zip(src_choices, dst_choices, offsets, amts):
             s_str, d_str = str(s), str(d)
             if s_str == d_str:
                 # pick next account cyclically to avoid self-transfer
-                d_str = normal_accounts[(normal_accounts.index(s_str) + 1) % len(normal_accounts)]
+                d_str = accounts[(acct_pos[s_str] + 1) % len(accounts)]
             dt = start_dt + timedelta(minutes=int(off))
             add_tx(s_str, d_str, float(amt), dt, 0, "normal", "ORGANIC")
 
