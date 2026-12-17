@@ -13,6 +13,7 @@ export default function NetworkGraph({
   graphData,
   selectedAccount,
   selectedAlert,
+  freezeAccounts = [],
   onSelectAccount,
 }) {
   const containerRef = useRef(null);
@@ -78,6 +79,16 @@ export default function NetworkGraph({
             opacity: 1,
           },
         },
+        {
+          selector: "node.frozen",
+          style: {
+            "border-width": 4,
+            "border-color": "#22d3ee",
+            shape: "diamond",
+            width: 28,
+            height: 28,
+          },
+        },
       ],
       layout: {
         name: layoutName,
@@ -99,11 +110,12 @@ export default function NetworkGraph({
     };
   }, [graphData, layoutName]);
 
-  // Highlight selected account and selected alert subgraph without re-running layout
+  // Highlight selected account, alert subgraph, and optional freeze set without re-running layout
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
     cy.elements().removeClass("highlighted");
+    cy.nodes().removeClass("frozen");
 
     if (selectedAccount) {
       cy.getElementById(selectedAccount).addClass("highlighted");
@@ -118,7 +130,13 @@ export default function NetworkGraph({
         if (txSet.has(e.id())) e.addClass("highlighted");
       });
     }
-  }, [selectedAccount, selectedAlert]);
+    if (freezeAccounts && freezeAccounts.length > 0) {
+      const fSet = new Set(freezeAccounts);
+      cy.nodes().forEach((n) => {
+        if (fSet.has(n.id())) n.addClass("frozen");
+      });
+    }
+  }, [selectedAccount, selectedAlert, freezeAccounts]);
 
   const handleFit = () => {
     if (cyRef.current) cyRef.current.fit(undefined, 28);

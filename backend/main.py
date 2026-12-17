@@ -9,16 +9,20 @@ from typing import Optional
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 import pandas as pd
+from pydantic import BaseModel, Field
 
 from backend.service import (
     DB_PATH,
     DEFAULT_TX_PATH,
+    MODEL_BUNDLE,
     get_conn,
     init_db,
+    load_transactions_df,
     run_full_analysis,
     store_transactions,
 )
 from data.generator import GeneratorConfig, generate_dataset
+from ml.standout import compute_minimum_harm_freeze, simulate_launderer_evasion
 
 
 @asynccontextmanager
@@ -333,3 +337,49 @@ def get_account_detail(account_id: str) -> dict:
             for t in tx_rows
         ],
     }
+
+
+class LaundererRequest(BaseModel):
+    split_parts: int = Field(default=2, ge=1, le=5)
+    extra_hops: int = Field(default=1, ge=0, le=4)
+    delay_hours: float = Field(default=4.0, ge=0.0, le=48.0)
+    run_quantum: bool = True
+
+
+@app.post("/simulate/launderer")
+def simulate_launderer(req: LaundererRequest) -> dict:
+    """Phase 7a: Apply launderer evasion tactics and measure caught vs missed."""
+    tx_df, _ = load_transactions_df()
+    return simulate_launderer_evasion(
+        tx_df,
+        MODEL_BUNDLE,
+        split_parts=req.split_parts,
+        extra_hops=req.extra_hops,
+        delay_hours=req.delay_hours,
+        run_quantum=req.run_quantum,
+    )
+
+
+@app.get("/freeze-plan")
+def get_freeze_plan() -> dict:
+    """Phase 7b: Compute minimum-harm account freeze set breaking all detected loops."""
+    tx_df, _ = load_transactions_df()
+    with get_conn() as conn:
+        alert_rows = conn.execute("SELECT * FROM alerts").fetchall()
+        acct_rows = conn.execute("SELECT account, risk_score FROM account_scores").fetchall()
+
+    alerts = [
+        {
+            "alert_id": r["alert_id"],
+            "pattern": r["pattern"],
+            "severity": r["severity"],
+            "primary_account": r["primary_account"],
+            "accounts": json.loads(r["accounts_json"]),
+            "tx_ids": json.loads(r["tx_ids_json"]),
+            "total_amount": r["total_amount"],
+            "reason": r["reason"],
+        }
+        for r in alert_rows
+    ]
+    account_scores = {r["account"]: {"risk_score": r["risk_score"]} for r in acct_rows}
+    return compute_minimum_harm_freeze(alerts, tx_df, account_scores=account_scores)

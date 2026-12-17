@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import NetworkGraph from "./components/NetworkGraph";
 import ModelComparison from "./components/ModelComparison";
+import StandoutPanel from "./components/StandoutPanel";
 
 const PATTERNS = [
   { key: "all", label: "All" },
@@ -25,6 +26,17 @@ export default function App() {
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [selectedAccountId, setSelectedAccountId] = useState(null);
   const [accountDetail, setAccountDetail] = useState(null);
+  const [freezePlan, setFreezePlan] = useState(null);
+  const [highlightedFreeze, setHighlightedFreeze] = useState([]);
+
+  const fetchFreezePlan = async () => {
+    try {
+      const res = await fetch("/api/freeze-plan");
+      if (res.ok) setFreezePlan(await res.json());
+    } catch {
+      // ignore if offline
+    }
+  };
 
   const fetchAlertsAndGraph = async (pat) => {
     const [alertsRes, graphRes] = await Promise.all([
@@ -64,6 +76,7 @@ export default function App() {
       setSummary(data.summary);
       setComparison(data.model_comparison);
       const loadedAlerts = await fetchAlertsAndGraph(patternFilter);
+      await fetchFreezePlan();
       if (loadedAlerts.length > 0) {
         setSelectedAlert(loadedAlerts[0]);
         await loadAccountDetail(loadedAlerts[0].primary_account);
@@ -131,6 +144,7 @@ export default function App() {
           setSummary(mJson.summary);
           setComparison(mJson.model_comparison);
           const loaded = await fetchAlertsAndGraph("all");
+          await fetchFreezePlan();
           if (loaded.length > 0 && !cancelled) {
             setSelectedAlert(loaded[0]);
             await loadAccountDetail(loaded[0].primary_account);
@@ -250,6 +264,7 @@ export default function App() {
             graphData={graphData}
             selectedAccount={selectedAccountId}
             selectedAlert={selectedAlert}
+            freezeAccounts={highlightedFreeze}
             onSelectAccount={loadAccountDetail}
           />
         </div>
@@ -397,6 +412,13 @@ export default function App() {
 
         <ModelComparison comparison={comparison} />
       </section>
+
+      <StandoutPanel
+        freezePlan={freezePlan}
+        onComputeFreeze={fetchFreezePlan}
+        onHighlightFreeze={setHighlightedFreeze}
+        onSelectAccount={loadAccountDetail}
+      />
     </div>
   );
 }
