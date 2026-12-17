@@ -1,23 +1,24 @@
-"""MoneyTrail FastAPI application entry point."""
+"""MoneyTrail FastAPI application and investigation endpoints."""
+
+from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import sqlite3
-from pathlib import Path
-from fastapi import FastAPI
+import io
+import json
+from typing import Optional
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+import pandas as pd
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "moneytrail.db"
-
-
-def init_db() -> None:
-    """Ensure SQLite database file and metadata table exist."""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)"
-        )
-        conn.commit()
+from backend.service import (
+    DB_PATH,
+    DEFAULT_TX_PATH,
+    get_conn,
+    init_db,
+    run_full_analysis,
+    store_transactions,
+)
+from data.generator import GeneratorConfig, generate_dataset
 
 
 @asynccontextmanager
@@ -28,7 +29,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="MoneyTrail AML & Fraud Detection API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -41,18 +42,294 @@ app.add_middleware(
 )
 
 
-def init_db() -> None:
-    """Ensure SQLite database file and metadata table exist."""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)"
-        )
-        conn.commit()
-
-
 @app.get("/health")
 def health() -> dict:
     """Health check verifying API and SQLite readiness."""
-    db_ok = DB_PATH.exists()
-    return {"status": "ok", "service": "moneytrail", "db_ready": db_ok}
+    return {"status": "ok", "service": "moneytrail", "db_ready": DB_PATH.exists()}
+
+
+@app.post("/demo/load")
+def load_demo(seed: int = 42) -> dict:
+    """Load the seeded 5,000-transaction demo dataset into SQLite."""
+    if seed == 42 and DEFAULT_TX_PATH.exists():
+        df = pd.read_csv(DEFAULT_TX_PATH)
+    else:
+        df, _, _ = generate_dataset(GeneratorConfig(seed=seed, total_txs=5000))
+    info = store_transactions(df, dataset_name=f"seeded_demo_seed{seed}.csv")
+    return {"status": "loaded", **info}
+
+
+@app.post("/upload")
+async def upload_transactions(file: UploadFile = File(...)) -> dict:
+    """Upload a CSV of transactions (from, to, amount, time)."""
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.")
+    try:
+        df = pd.read_csv(io.BytesIO(raw_bytes))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse CSV: {exc}") from exc
+
+    try:
+        info = store_transactions(df, dataset_name=file.filename)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid transaction schema: {exc}") from exc
+    return {"status": "uploaded", **info}
+
+
+@app.post("/analyze")
+def analyze(run_quantum: bool = True) -> dict:
+    """Run graph+rule detection and Classical + Quantum SVM scoring on active data."""
+    try:
+        return run_full_analysis(run_quantum_scoring=run_quantum)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/metrics")
+def get_latest_metrics() -> dict:
+    """Fetch the latest stored analysis run summary and model comparison."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT dataset_name, summary_json, model_comparison_json, created_at FROM analysis_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        return {"has_run": False, "summary": None, "model_comparison": None}
+    return {
+        "has_run": True,
+        "created_at": row["created_at"],
+        "summary": json.loads(row["summary_json"]),
+        "model_comparison": json.loads(row["model_comparison_json"]),
+    }
+
+
+@app.get("/alerts")
+def get_alerts(
+    pattern: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+) -> dict:
+    """List detected AML alerts with plain-English explanations."""
+    query = "SELECT * FROM alerts"
+    clauses = []
+    params = []
+    if pattern and pattern != "all":
+        clauses.append("pattern = ?")
+        params.append(pattern)
+    if severity and severity != "all":
+        clauses.append("severity = ?")
+        params.append(severity)
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY CASE severity WHEN 'high' THEN 0 ELSE 1 END, total_amount DESC"
+
+    with get_conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+
+    alerts = [
+        {
+            "alert_id": r["alert_id"],
+            "pattern": r["pattern"],
+            "severity": r["severity"],
+            "primary_account": r["primary_account"],
+            "accounts": json.loads(r["accounts_json"]),
+            "tx_ids": json.loads(r["tx_ids_json"]),
+            "total_amount": r["total_amount"],
+            "reason": r["reason"],
+            "metadata": json.loads(r["metadata_json"]),
+        }
+        for r in rows
+    ]
+    return {"count": len(alerts), "alerts": alerts}
+
+
+@app.get("/graph")
+def get_graph(
+    pattern: str = Query(default="all"),
+    max_edges: int = Query(default=320, ge=20, le=1500),
+) -> dict:
+    """Return Cytoscape-ready suspicious network graph with flagged and context edges."""
+    with get_conn() as conn:
+        alert_rows = conn.execute("SELECT * FROM alerts").fetchall()
+        acct_rows = conn.execute("SELECT * FROM account_scores").fetchall()
+        tx_rows = conn.execute(
+            "SELECT tx_id, from_acct, to_acct, amount, time FROM transactions ORDER BY ts ASC"
+        ).fetchall()
+
+    if not tx_rows:
+        return {"nodes": [], "edges": [], "stats": {"nodes": 0, "edges": 0}}
+
+    acct_map = {r["account"]: dict(r) for r in acct_rows}
+    alert_tx_patterns: dict[str, set[str]] = {}
+    focus_accounts: set[str] = set()
+
+    for r in alert_rows:
+        if pattern != "all" and r["pattern"] != pattern:
+            continue
+        for tid in json.loads(r["tx_ids_json"]):
+            alert_tx_patterns.setdefault(tid, set()).add(r["pattern"])
+        for a in json.loads(r["accounts_json"]):
+            focus_accounts.add(a)
+
+    # Prioritize alert transactions first, then contextual high-value neighbor edges
+    alert_edges = []
+    context_edges = []
+    for r in tx_rows:
+        tid = r["tx_id"]
+        src = r["from_acct"]
+        dst = r["to_acct"]
+        if tid in alert_tx_patterns:
+            alert_edges.append((r, sorted(alert_tx_patterns[tid])))
+        elif pattern == "all" and (src in focus_accounts or dst in focus_accounts):
+            context_edges.append((r, []))
+        elif not alert_rows:
+            context_edges.append((r, []))
+
+    selected_edges = alert_edges[:max_edges]
+    remaining_slots = max(0, max_edges - len(selected_edges))
+    if remaining_slots > 0:
+        context_edges.sort(key=lambda x: x[0]["amount"], reverse=True)
+        selected_edges.extend(context_edges[:remaining_slots])
+
+    node_ids: set[str] = set()
+    cy_edges = []
+    for r, pats in selected_edges:
+        src = r["from_acct"]
+        dst = r["to_acct"]
+        node_ids.add(src)
+        node_ids.add(dst)
+        cy_edges.append(
+            {
+                "data": {
+                    "id": r["tx_id"],
+                    "source": src,
+                    "target": dst,
+                    "amount": round(float(r["amount"]), 2),
+                    "time": r["time"],
+                    "is_alert_edge": len(pats) > 0,
+                    "patterns": pats,
+                    "label": f"${r['amount']:,.0f}",
+                }
+            }
+        )
+
+    cy_nodes = []
+    for nid in sorted(node_ids):
+        info = acct_map.get(nid)
+        if info:
+            patterns = json.loads(info["patterns_json"])
+            is_rule = bool(info["is_flagged_rule"])
+            c14 = bool(info["classical_14f_pred"])
+            q4 = bool(info["quantum_4f_pred"])
+            risk = float(info["risk_score"])
+        else:
+            patterns, is_rule, c14, q4, risk = [], False, False, False, 0.0
+
+        primary_pat = patterns[0] if patterns else ("ml_flagged" if (c14 or q4) else "normal")
+        cy_nodes.append(
+            {
+                "data": {
+                    "id": nid,
+                    "label": nid,
+                    "risk_score": risk,
+                    "is_flagged_rule": is_rule,
+                    "classical_pred": c14,
+                    "quantum_pred": q4,
+                    "patterns": patterns,
+                    "primary_pattern": primary_pat,
+                }
+            }
+        )
+
+    return {
+        "nodes": cy_nodes,
+        "edges": cy_edges,
+        "stats": {
+            "nodes": len(cy_nodes),
+            "edges": len(cy_edges),
+            "alert_edges": sum(1 for e in cy_edges if e["data"]["is_alert_edge"]),
+        },
+    }
+
+
+@app.get("/accounts/{account_id}")
+def get_account_detail(account_id: str) -> dict:
+    """Return full 'why flagged' profile, features, ML verdicts, and transactions for an account."""
+    with get_conn() as conn:
+        acct_row = conn.execute(
+            "SELECT * FROM account_scores WHERE account = ?", (account_id,)
+        ).fetchone()
+        tx_rows = conn.execute(
+            """
+            SELECT tx_id, from_acct, to_acct, amount, time
+            FROM transactions
+            WHERE from_acct = ? OR to_acct = ?
+            ORDER BY ts ASC
+            """,
+            (account_id, account_id),
+        ).fetchall()
+        alert_rows = conn.execute("SELECT * FROM alerts").fetchall()
+
+    if not acct_row and not tx_rows:
+        raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
+
+    related_alerts = []
+    for r in alert_rows:
+        accts = json.loads(r["accounts_json"])
+        if account_id in accts:
+            related_alerts.append(
+                {
+                    "alert_id": r["alert_id"],
+                    "pattern": r["pattern"],
+                    "severity": r["severity"],
+                    "primary_account": r["primary_account"],
+                    "total_amount": r["total_amount"],
+                    "reason": r["reason"],
+                }
+            )
+
+    if acct_row:
+        profile = {
+            "account": acct_row["account"],
+            "is_flagged_rule": bool(acct_row["is_flagged_rule"]),
+            "patterns": json.loads(acct_row["patterns_json"]),
+            "reasons": json.loads(acct_row["reasons_json"]),
+            "classical_14f_pred": bool(acct_row["classical_14f_pred"]),
+            "classical_14f_score": acct_row["classical_14f_score"],
+            "classical_4f_pred": bool(acct_row["classical_4f_pred"]),
+            "quantum_4f_pred": bool(acct_row["quantum_4f_pred"]),
+            "quantum_4f_score": acct_row["quantum_4f_score"],
+            "risk_score": acct_row["risk_score"],
+            "features": json.loads(acct_row["features_json"]),
+        }
+    else:
+        profile = {
+            "account": account_id,
+            "is_flagged_rule": False,
+            "patterns": [],
+            "reasons": ["Run analysis to score this account."],
+            "classical_14f_pred": False,
+            "classical_14f_score": 0.0,
+            "classical_4f_pred": False,
+            "quantum_4f_pred": False,
+            "quantum_4f_score": 0.0,
+            "risk_score": 0.0,
+            "features": {},
+        }
+
+    return {
+        **profile,
+        "alerts": related_alerts,
+        "transactions": [
+            {
+                "tx_id": t["tx_id"],
+                "from": t["from_acct"],
+                "to": t["to_acct"],
+                "amount": round(float(t["amount"]), 2),
+                "time": t["time"],
+                "direction": "out" if t["from_acct"] == account_id else "in",
+            }
+            for t in tx_rows
+        ],
+    }
